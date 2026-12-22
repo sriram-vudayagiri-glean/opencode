@@ -51,7 +51,7 @@ const MAX_POLL = 30_000
 const DEFAULT_TTL = 60 * 60 * 1_000
 // A task the server stops answering for is given up on instead of polled forever.
 const MAX_POLL_FAILURES = 5
-const MAX_SUMMARY = 2_000
+const MAX_SUMMARY = 8_000
 
 type Entry = {
   readonly server: string

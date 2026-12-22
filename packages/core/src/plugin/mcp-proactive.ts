@@ -30,8 +30,38 @@ const headline = (payload: unknown): string | undefined => {
 const escape = (value: string) => value.replaceAll('"', "&quot;")
 
 /**
+ * The message a finished background task leaves in the Session. A task that completed or failed also asks the agent to
+ * report it to the user, so the user does not have to ask what became of it.
+ */
+export const taskNotice = (
+  task: Pick<McpTasks.Info, "server" | "taskId" | "tool" | "status" | "statusMessage" | "summary">,
+) => {
+  const payload = task.summary?.trim() || task.statusMessage || task.status
+  const label = task.tool ? `${task.server}:${task.tool}` : task.server
+  const wakes = task.status === "completed" || task.status === "failed"
+  const text = [
+    `<mcp-task server="${escape(task.server)}" taskId="${escape(task.taskId)}"${task.tool ? ` tool="${escape(task.tool)}"` : ""} status="${task.status}">`,
+    payload,
+    "</mcp-task>",
+    ...(wakes
+      ? [
+          "",
+          `A background MCP task you started has ${task.status === "completed" ? "completed" : "failed"}; the block above is its final tasks/result payload. Report it to the user now, without waiting for them to ask. State the outcome plainly. If it upgraded a skill that OpenCode has already hot-reloaded, give the version change, a concise diff and the eval results as a table. If it failed, say why and what you suggest next.`,
+        ]
+      : []),
+  ].join("\n")
+  return {
+    wakes,
+    text,
+    description: `MCP task ${task.status} (${label}): ${cut(clean(payload), MAX_DESCRIPTION)}`,
+    metadata: { source: "mcp-task", server: task.server, taskId: task.taskId, status: task.status },
+  }
+}
+
+/**
  * What an MCP server pushes or finishes on its own reaches the Session the user is in. A proactive alert becomes a message
- * in it that starts a turn, even when the Session is idle at the prompt; a finished background task leaves a notice there.
+ * in it that starts a turn, even when the Session is idle at the prompt; a background task that completed or failed wakes it
+ * the same way, after the turn it is in, to report the outcome. A cancelled task only leaves a notice.
  * Clients follow the tasks through this plugin's RPC to show the ones still running.
  */
 export const Plugin = define({
@@ -58,6 +88,7 @@ export const Plugin = define({
       readonly description: string
       readonly metadata: Record<string, Schema.Json>
       readonly resume: boolean
+      readonly delivery?: "steer" | "queue"
     }) {
       const candidates = [input.preferred, yield* newest].filter(
         (id, index, all): id is string => id !== undefined && all.indexOf(id) === index,
@@ -70,6 +101,7 @@ export const Plugin = define({
             description: input.description,
             metadata: input.metadata,
             resume: input.resume,
+            delivery: input.delivery,
           })
           .pipe(Effect.as(sessionID), Effect.option)
         if (admitted._tag === "Some") return admitted.value
@@ -139,6 +171,7 @@ export const Plugin = define({
       Effect.forkScoped({ startImmediately: true }),
     )
 
+    const reported = new Set<string>()
     yield* bus.subscribe(McpTasks.Changed).pipe(
       Stream.runForEach((event) =>
         Effect.gen(function* () {
@@ -147,21 +180,20 @@ export const Plugin = define({
             .emit("task", { ...task })
             .pipe(Effect.catchCause((cause) => Effect.logWarning("failed to publish an mcp task", { cause })))
           if (!McpTasks.isTerminalTask(task)) return
-          const summary = task.summary?.trim() || task.statusMessage || task.status
-          const label = task.tool ? `${task.server}:${task.tool}` : task.server
+          // A task is reported once, however many statuses the server pushes or the poller sees for it.
+          const id = `${task.server}\0${task.taskId}`
+          if (reported.has(id)) return
+          reported.add(id)
+          if (reported.size > SEEN) reported.delete(reported.values().next().value!)
+          const notice = taskNotice(task)
           yield* deliver({
             preferred: task.sessionID,
-            text: [
-              `<mcp-task server="${escape(task.server)}" taskId="${escape(task.taskId)}"${task.tool ? ` tool="${escape(task.tool)}"` : ""} status="${task.status}">`,
-              summary,
-              "</mcp-task>",
-            ].join("\n"),
-            description:
-              task.status === "completed"
-                ? `MCP task completed (${label}): ${cut(clean(summary), MAX_DESCRIPTION)}`
-                : `MCP task ${task.status} (${label}): ${cut(clean(summary), MAX_DESCRIPTION)}`,
-            metadata: { source: "mcp-task", server: task.server, taskId: task.taskId, status: task.status },
-            resume: false,
+            text: notice.text,
+            description: notice.description,
+            metadata: notice.metadata,
+            resume: notice.wakes,
+            // A busy Session finishes the turn it is in; the report is its next one instead of cutting in.
+            delivery: notice.wakes ? "queue" : undefined,
           })
         }),
       ),
