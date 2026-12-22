@@ -290,7 +290,9 @@ describe("MCP events client", () => {
       expect((yield* eventServer({ protocol: "legacy" })).events).toBeUndefined()
       const undeclared = yield* eventServer({ declares: false })
       expect(undeclared.events).toBeUndefined()
-      expect(undeclared.state.capabilities).not.toHaveProperty("extensions")
+      // Tasks are always offered; Events only when the server declares them.
+      expect(undeclared.state.capabilities).toMatchObject({ extensions: { "io.modelcontextprotocol/tasks": {} } })
+      expect(undeclared.state.capabilities).not.toMatchObject({ extensions: { "io.modelcontextprotocol/events": {} } })
     }),
   )
 })

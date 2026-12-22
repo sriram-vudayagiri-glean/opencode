@@ -6,6 +6,7 @@ import { McpTasks } from "@opencode/core/mcp/tasks"
 import { Effect, Fiber } from "effect"
 import { TestClock } from "effect/testing"
 import { hostEnvironmentLayer } from "../fixture/environment"
+import { serveModernTasks } from "./fixture/modern-tasks"
 import { testEffect } from "../lib/effect"
 
 const it = testEffect(hostEnvironmentLayer)
@@ -203,6 +204,61 @@ describe("MCP Tasks over a legacy connection", () => {
       expect(called.task).toBeUndefined()
       expect(called.content[0]).toMatchObject({ type: "text", text: "ran inline" })
       expect(calls.find((call) => call.method === "tools/call")?.task).toBeUndefined()
+    }),
+  )
+})
+
+describe("MCP Tasks over a 2026-07-28 connection", () => {
+  const serve = serveModernTasks
+  it.effect("advertises the Tasks extension and tracks the flat task view a call answers with", () =>
+    Effect.gen(function* () {
+      const { connection, calls } = yield* serve({ extension: true })
+      expect(connection.modern).toBe(true)
+      expect(connection.tasks).toBeDefined()
+      yield* connection.tools()
+      const started = yield* connection.callTool({ name: "slow" })
+
+      expect(started.task).toEqual({ taskId: "task-1", status: "working", ttl: 60_000, pollInterval: 2_000 })
+      expect(started.content[0]).toMatchObject({ type: "text" })
+      const call = calls.find((entry) => entry.method === "tools/call")
+      // The server decides to return a task; the client never asks for one with `params.task`.
+      expect(call?.params).not.toHaveProperty("task")
+      expect(JSON.stringify(call?.params?._meta)).toContain("io.modelcontextprotocol/tasks")
+    }),
+  )
+
+  it.effect("reads a task's status and result, with tasks/result sent under its own name", () =>
+    Effect.gen(function* () {
+      const { connection, calls } = yield* serve({ extension: true })
+      const tasks = connection.tasks!
+      expect(yield* tasks.get("task-1")).toEqual({ taskId: "task-1", status: "completed", ttl: 60_000 })
+      expect((yield* tasks.result("task-1")).content[0]).toMatchObject({ type: "text", text: "finished" })
+      expect(calls.map((entry) => entry.method)).toContain("tasks/result")
+      expect(calls.map((entry) => entry.method)).not.toContain("ai.opencode/tasks/result")
+    }),
+  )
+
+  it.effect("delivers a pushed task status to its callback", () =>
+    Effect.gen(function* () {
+      const { connection, server } = yield* serve({ extension: true })
+      const statuses: McpClient.Task[] = []
+      connection.onTaskStatus((entry) => statuses.push(entry))
+      yield* Effect.promise(() =>
+        server.send({
+          jsonrpc: "2.0",
+          method: "notifications/tasks/status",
+          params: { taskId: "task-1", status: "completed", ttlMs: 60_000 },
+        }),
+      )
+      yield* reached(() => statuses.length === 1)
+      expect(statuses[0]).toEqual({ taskId: "task-1", status: "completed", ttl: 60_000 })
+    }),
+  )
+
+  it.effect("offers no tasks when the server does not declare the extension", () =>
+    Effect.gen(function* () {
+      const { connection } = yield* serve({ extension: false })
+      expect(connection.tasks).toBeUndefined()
     }),
   )
 })

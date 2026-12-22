@@ -55,6 +55,16 @@ import type { Session } from "@opencode/schema/session"
 import { isRecord } from "@opencode/util/record"
 import { codecFor } from "../tool/runtime.js"
 import { McpStdio } from "./stdio.js"
+import {
+  TASK_LIST_METHOD,
+  TASK_RESULT_METHOD,
+  TASK_STATUS_METHOD,
+  TASKS_EXTENSION,
+  taskAware,
+  taskHandle,
+  taskOf,
+  type Task as WireTask,
+} from "./task-wire.js"
 import { McpTarget } from "./target.js"
 import { EventStreamRejectedError, EventStreamTerminatedError, reopen } from "./event-stream.js"
 import {
@@ -211,21 +221,36 @@ export const decodeSkills = (entries: ReadonlyArray<unknown>): ReadonlyArray<Ski
 // MCP Tasks (SEP-1686, 2025-11-25): a task-augmented `tools/call` answers with a task handle instead of a result. The
 // SDK keeps the wire types but has no runtime, so these requests go out through `client.request` with our own schemas.
 const DEFAULT_TASK_TTL = 60 * 60 * 1_000
-const TaskFields = Schema.Struct({
-  taskId: Schema.String,
-  status: Schema.String,
-  statusMessage: Schema.optional(Schema.String),
-  createdAt: Schema.optional(Schema.String),
-  lastUpdatedAt: Schema.optional(Schema.String),
-  ttl: Schema.optional(Schema.NullOr(Schema.Number)),
-  pollInterval: Schema.optional(Schema.Number),
-})
-/** A task as a server reports it: `working` and `input_required` are live; `completed`, `failed` and `cancelled` are final. */
-export type Task = typeof TaskFields.Type
-const TaskResult = Schema.toStandardSchemaV1(TaskFields)
-const TaskList = Schema.toStandardSchemaV1(
-  Schema.Struct({ tasks: Schema.Array(TaskFields), nextCursor: Schema.optional(Schema.String) }),
-)
+export type Task = WireTask
+const issue = (message: string): StandardSchemaV1.FailureResult => ({ issues: [{ message }] })
+const TaskResult: StandardSchemaV1<unknown, Task> = {
+  "~standard": {
+    version: 1,
+    vendor: "opencode",
+    validate: (value) => {
+      const task = taskOf(value)
+      return task ? { value: task } : issue("Expected a task with a taskId and a status")
+    },
+  },
+}
+const TaskList: StandardSchemaV1<unknown, { readonly tasks: ReadonlyArray<Task>; readonly nextCursor?: string }> = {
+  "~standard": {
+    version: 1,
+    vendor: "opencode",
+    validate: (value) => {
+      if (!isRecord(value) || !Array.isArray(value.tasks)) return issue("Expected a list of tasks")
+      return {
+        value: {
+          tasks: value.tasks.flatMap((entry) => {
+            const task = taskOf(entry)
+            return task ? [task] : []
+          }),
+          ...(typeof value.nextCursor === "string" ? { nextCursor: value.nextCursor } : {}),
+        },
+      }
+    },
+  },
+}
 const TASK_LIST_PAGES = 20
 
 /** A proactive event a server pushed outside any request, as `notifications/events/alert`. */
@@ -493,15 +518,13 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
         // Legacy era only: roots are deprecated as of 2026-07-28 and modern servers cannot request them.
         // Some legacy servers refuse to run without one (https://github.com/anomalyco/opencode/issues/2308).
         ...(options.roots === false ? {} : { roots: {} }),
-        ...(options.events || options.skills || options.apps
-          ? {
-              extensions: {
-                ...(options.events ? { [EVENTS]: {} } : {}),
-                ...(options.skills ? { [SKILLS_EXTENSION_ID]: {} } : {}),
-                ...(options.apps ? { [Mcp.APP_EXTENSION]: { mimeTypes: [Mcp.APP_MIME] } } : {}),
-              },
-            }
-          : {}),
+        extensions: {
+          ...(options.events ? { [EVENTS]: {} } : {}),
+          ...(options.skills ? { [SKILLS_EXTENSION_ID]: {} } : {}),
+          ...(options.apps ? { [Mcp.APP_EXTENSION]: { mimeTypes: [Mcp.APP_MIME] } } : {}),
+          // A 2026-07-28 server returns a task for a long call only to a client that says it can follow one.
+          [TASKS_EXTENSION]: {},
+        },
       },
       versionNegotiation: negotiation(
         protocol,
@@ -561,7 +584,7 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
     client.setNotificationHandler("notifications/events/alert", { params: AnyValue }, (params) =>
       pushed.alert({ method: "notifications/events/alert", params: isRecord(params) ? params : { value: params } }),
     )
-    client.setNotificationHandler("notifications/tasks/status", { params: TaskResult }, (params) => pushed.task(params))
+    client.setNotificationHandler(TASK_STATUS_METHOD, { params: TaskResult }, (params) => pushed.task(params))
     if (elicitation) {
       // A 2026-07-28 server asks for input in the result of the request that needs it. Our SDK patch puts
       // that request's options on the context (`mcpReq.origin`, see patches/@modelcontextprotocol%2Fclient),
@@ -578,7 +601,7 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
     }
 
     yield* Effect.tryPromise({
-      try: (signal) => client.connect(transport, { timeout: startup, signal }),
+      try: (signal) => client.connect(taskAware(transport), { timeout: startup, signal }),
       catch: (error) => error,
     }).pipe(Effect.onError(() => Effect.promise(() => transport.close()).pipe(Effect.ignore)))
     return client
@@ -813,9 +836,14 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
     const skills =
       options.skills && advertised("resources") ? new SkillsClient(client, { skipInvalid: true }) : undefined
 
-    // MCP Tasks exist on the 2025-11-25 wire only; 2026-07-28 replaced them with an extension.
-    const serverTasks = client.getServerCapabilities() as { readonly tasks?: unknown } | undefined
-    const taskCapability = isRecord(serverTasks?.tasks) ? serverTasks.tasks : undefined
+    // MCP Tasks: a 2025-11-25 server declares `capabilities.tasks`; a 2026-07-28 server declares the Tasks extension
+    // (and may still declare `tasks`, which says which of the task requests it keeps).
+    const serverCapabilities = client.getServerCapabilities() as
+      | { readonly tasks?: unknown; readonly extensions?: Record<string, unknown> }
+      | undefined
+    const taskCapability = isRecord(serverCapabilities?.tasks) ? serverCapabilities.tasks : undefined
+    const taskExtension = serverCapabilities?.extensions?.[TASKS_EXTENSION]
+    const modern = client.getProtocolEra() === "modern"
     const callsAsTask =
       isRecord(taskCapability?.requests) && isRecord(taskCapability.requests.tools)
         ? taskCapability.requests.tools.call !== undefined
@@ -830,11 +858,10 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
       const result = isRecord(value) ? value : {}
       return { ...result, content: Array.isArray(result.content) ? result.content : [] } as SdkCallToolResult
     }
-    // The server accepted a task-augmented call: the model is told the work is running in the background.
+    // The server accepted the call as a task: the model is told the work is running in the background.
     const taskOrResult = (value: unknown): SdkCallToolResult => {
-      const created = isRecord(value) ? decodeTask(value.task) : Option.none<Task>()
-      if (Option.isNone(created)) return sdkResult(value)
-      const task = created.value
+      const task = taskHandle(value)
+      if (task === undefined) return sdkResult(value)
       return {
         content: [
           {
@@ -845,44 +872,61 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
         task,
       } as SdkCallToolResult
     }
-    const tasks: Tasks | undefined =
-      client.getProtocolEra() === "modern" || (!taskCapability && !callsAsTask)
-        ? undefined
-        : {
-            get: (taskId) => taskRequest("get MCP task", "tasks/get", { taskId }, TaskResult),
-            result: (taskId) =>
-              Effect.tryPromise({
-                try: (signal) =>
-                  client.request({ method: "tasks/result", params: { taskId } }, AnyValue, {
-                    signal,
-                    timeout: execution,
-                  }),
-                catch: failure,
-              }).pipe(
-                Effect.tapError((error) =>
-                  Effect.logWarning("failed to get MCP task result", { server, error: error.message }),
-                ),
-                Effect.map((result) => toCallToolResult(sdkResult(result))),
+    const tasksOffered = taskCapability !== undefined || callsAsTask || taskExtension !== undefined
+    const tasks: Tasks | undefined = !tasksOffered
+      ? undefined
+      : {
+          get: (taskId) => taskRequest("get MCP task", "tasks/get", { taskId }, TaskResult),
+          result: (taskId) => {
+            const fetch = Effect.tryPromise({
+              try: (signal) =>
+                client.request({ method: modern ? TASK_RESULT_METHOD : "tasks/result", params: { taskId } }, AnyValue, {
+                  signal,
+                  timeout: execution,
+                }),
+              catch: failure,
+            })
+            // A 2026-07-28 server may have dropped `tasks/result` and answer `tasks/get` with the result once it has one.
+            const inline = Effect.tryPromise({
+              try: (signal) =>
+                client.request({ method: "tasks/get", params: { taskId } }, AnyValue, { ...catalog, signal }),
+              catch: failure,
+            }).pipe(
+              Effect.flatMap((value) => {
+                const reported = isRecord(value) && isRecord(value.result) ? value.result : value
+                return isRecord(reported) && Array.isArray(reported.content)
+                  ? Effect.succeed(reported)
+                  : Effect.fail(new Error("The server has no result for this task."))
+              }),
+            )
+            return (modern ? fetch.pipe(Effect.catch(() => inline)) : fetch).pipe(
+              Effect.tapError((error) =>
+                Effect.logWarning("failed to get MCP task result", { server, error: error.message }),
               ),
-            list: Effect.fnUntraced(function* () {
-              if (taskCapability?.list === undefined) return []
-              const all: Task[] = []
-              let cursor: string | undefined
-              for (let page = 0; page < TASK_LIST_PAGES; page++) {
-                const result = yield* taskRequest(
-                  "list MCP tasks",
-                  "tasks/list",
-                  cursor === undefined ? {} : { cursor },
-                  TaskList,
-                )
-                all.push(...result.tasks)
-                cursor = result.nextCursor
-                if (cursor === undefined) break
-              }
-              return all
-            }),
-            cancel: (taskId) => taskRequest("cancel MCP task", "tasks/cancel", { taskId }, TaskResult),
-          }
+              Effect.map((result) => toCallToolResult(sdkResult(result))),
+            )
+          },
+          list: Effect.fnUntraced(function* () {
+            const listed =
+              taskCapability?.list !== undefined || (isRecord(taskExtension) && taskExtension.list !== undefined)
+            if (!listed) return []
+            const all: Task[] = []
+            let cursor: string | undefined
+            for (let page = 0; page < TASK_LIST_PAGES; page++) {
+              const result = yield* taskRequest(
+                "list MCP tasks",
+                modern ? TASK_LIST_METHOD : "tasks/list",
+                cursor === undefined ? {} : { cursor },
+                TaskList,
+              )
+              all.push(...result.tasks)
+              cursor = result.nextCursor
+              if (cursor === undefined) break
+            }
+            return all
+          }),
+          cancel: (taskId) => taskRequest("cancel MCP task", "tasks/cancel", { taskId }, TaskResult),
+        }
 
     // Annotated rather than `satisfies`: the inferred SDK types are cyclic, so declaration emit needs the named type.
     const connection: Connection = {
@@ -1097,7 +1141,10 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
       callTool: (input) => {
         // A tool that runs as a task answers at once with a handle, so the caller isn't held for the whole run.
         const support = listed.get(input.name)?.execution?.taskSupport
-        const asTask = tasks !== undefined && (support === "required" || (support === "optional" && callsAsTask))
+        // 2025-11-25 asks for a task with `params.task`. On 2026-07-28 the server decides, because the client said it can
+        // follow one, so the call goes out as any other and the task view comes back in place of a result.
+        const asTask =
+          !modern && tasks !== undefined && (support === "required" || (support === "optional" && callsAsTask))
         const call = asTask
           ? Effect.tryPromise({
               try: (signal) =>
@@ -1142,7 +1189,7 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
                   },
                 ),
               catch: (error) => error,
-            })
+            }).pipe(Effect.map((result) => (taskHandle(result) === undefined ? result : taskOrResult(result))))
         // A modern server rejects headers mirrored from a stale definition before running the tool,
         // so relist and retry once with the fresh definition.
         return call.pipe(
@@ -1284,7 +1331,6 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
   })
 })
 
-const decodeTask = Schema.decodeUnknownOption(TaskFields)
 const decodeMethodNotFound = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ error: Schema.Struct({ code: Schema.Literal(-32601) }) })),
 )

@@ -13,6 +13,8 @@ import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Model } from "@opencode/core/model"
 import { Bus } from "@opencode/core/bus"
 import type { McpClient } from "@opencode/core/mcp/client"
+import { hostEnvironmentLayer } from "../fixture/environment"
+import { serveModernTasks } from "../mcp/fixture/modern-tasks"
 import { McpTasks } from "@opencode/core/mcp/tasks"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
@@ -28,8 +30,9 @@ import { languageModel } from "../../../ai/test/lib/model"
 
 const llmLayer = TestLLM.layer({ fallback: TestLLM.text("Working on it", "work") })
 const it = testEffect(
-  Layer.merge(
+  Layer.mergeAll(
     llmLayer,
+    hostEnvironmentLayer,
     AppNodeBuilder.build(LayerNode.group([Session.node, LocationServiceMap.node, Job.node, KV.node, Bus.node]), [
       Global.node.replace(tempGlobalLayer),
       offlineModels,
@@ -229,6 +232,53 @@ describe("MCP task wake-up", () => {
       const requests = yield* llm.requests()
       expect(requests).toHaveLength(before + 1)
       expect(requestText(requests.at(-1)!)).toContain("skill upgraded to v2: 6/6 evals passing")
+      expect(yield* synthetics(session.id)).toHaveLength(1)
+    }),
+  )
+
+  it.live("follows a 2026-07-28 task from the call to the push, and wakes the session with its result", () =>
+    Effect.gen(function* () {
+      const session = yield* project()
+      const sessions = yield* Session.Service
+      const bus = yield* Bus.Service
+      const llm = yield* TestLLM.Test
+      yield* llm.serve(() => TestLLM.text("Reported.", "report"))
+      yield* sessions.prompt({ sessionID: session.id, text: "hello" })
+      yield* sessions.wait(session.id)
+      const before = (yield* llm.requests()).length
+
+      const { connection, server, calls } = yield* serveModernTasks({ extension: true })
+      const tracker = McpTasks.make({ bus, client: () => connection, fork: (effect) => Effect.runFork(effect) })
+      connection.onTaskStatus((task) => void Effect.runFork(tracker.update("devdock", task)))
+
+      yield* connection.tools()
+      const call = yield* connection.callTool({ name: "slow", sessionID: session.id })
+      expect(call.task).toMatchObject({ taskId: "task-1", status: "working" })
+      yield* tracker.track({
+        server: "devdock",
+        task: call.task!,
+        tool: "record_outcome_and_improve_skill",
+        sessionID: session.id,
+      })
+
+      // The server finishes the task and says so on the connection, as a 2026-07-28 server does on its listen stream.
+      yield* Effect.promise(() =>
+        server.send({
+          jsonrpc: "2.0",
+          method: "notifications/tasks/status",
+          params: { taskId: "task-1", status: "completed", ttlMs: 60_000 },
+        }),
+      )
+      yield* eventually(llm.requests(), (requests) => requests.length > before)
+      yield* sessions.wait(session.id)
+
+      expect(calls.filter((entry) => entry.method === "tasks/result")).toHaveLength(1)
+      const requests = yield* llm.requests()
+      expect(requests).toHaveLength(before + 1)
+      const prompt = requestText(requests.at(-1)!)
+      expect(prompt).toContain("finished")
+      expect(prompt).toContain("devdock")
+      expect(prompt).toContain("record_outcome_and_improve_skill")
       expect(yield* synthetics(session.id)).toHaveLength(1)
     }),
   )
