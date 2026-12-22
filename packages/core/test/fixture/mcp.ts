@@ -27,6 +27,7 @@ export const emptyMcp = Mcp.Service.of({
   skills: () => Effect.succeed([]),
   readSkill: () => Effect.die("unused mcp.readSkill"),
   getSkill: () => Effect.die("unused mcp.getSkill"),
+  tasks: () => Effect.succeed([]),
   events: () => Effect.undefined,
   follow: () => Stream.die("unused Mcp.follow"),
   subscribe: () => Effect.die("unused Mcp.subscribe"),

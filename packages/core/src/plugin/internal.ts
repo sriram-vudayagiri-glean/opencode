@@ -133,6 +133,7 @@ import { OpencodePlugin } from "./provider/opencode.js"
 import { WebSearchPlugins } from "./websearch/index.js"
 import { SkillPlugin } from "./skill.js"
 import { McpSkillPlugin } from "./mcp-skill.js"
+import { McpProactivePlugin } from "./mcp-proactive.js"
 import { VcsHgPlugin } from "./vcs/hg.js"
 import { ToolInputRepairPlugin } from "./tool-input-repair.js"
 import { OptimizePlugin } from "./optimize.js"
@@ -294,6 +295,7 @@ const post = [
   ConfigSkillPlugin.CompatibilityPlugin,
   ConfigSkillPlugin.Plugin,
   McpSkillPlugin.Plugin,
+  McpProactivePlugin.Plugin,
   ConfigIdentityPlugin.Plugin,
   ConfigProviderPlugin.Plugin,
   // After config's plugin, so the providers it discovers for already carry their configured settings and headers.

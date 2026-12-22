@@ -56,6 +56,7 @@ import { McpLifecycle } from "./lifecycle.js"
 import { McpPool } from "./pool.js"
 import { McpResilience } from "./resilience.js"
 import { McpTarget } from "./target.js"
+import { McpTasks } from "./tasks.js"
 
 export const ServerName = Schema.String.pipe(Schema.brand("MCP.ServerName"))
 export type ServerName = typeof ServerName.Type
@@ -192,6 +193,9 @@ const changes = {
 const SEEN_EVENTS = 100
 const MAX_CURSOR = 4096
 
+// Notification params arrive as JSON; keeping only what survives a JSON round trip makes them publishable.
+const toJson = (value: unknown): Schema.Json => JSON.parse(JSON.stringify(value ?? null))
+
 const isEnded = (error: Error) =>
   error instanceof EventStreamRejectedError ||
   error instanceof EventStreamTerminatedError ||
@@ -262,6 +266,8 @@ export interface Interface extends State.Transformable<Editor> {
     readonly server: ServerName | string
     readonly uri: string
   }) => Effect.Effect<McpClient.Skill, NotFoundError | Error>
+  /** The background MCP tasks being followed, and those that ended recently. */
+  readonly tasks: () => Effect.Effect<ReadonlyArray<McpTasks.Info>>
   /** Experimental: MCP Events of a connected server that offers them. */
   readonly events: (server: ServerName | string) => Effect.Effect<McpClient.Events | undefined, NotFoundError>
   /**
@@ -480,6 +486,15 @@ export const layer = (options?: Options) =>
         Effect.forkIn(effect, root, { startImmediately: true }).pipe(Effect.flatMap(Fiber.join))
       // Attached connections lock separately so a configured server of the same name never contends.
       const attachedLocks = KeyedMutex.makeUnsafe<ServerName>()
+      // Background MCP tasks, from the call that started each to the status that ends it.
+      const taskTracker = McpTasks.make({
+        bus,
+        client: (server) => {
+          const name = ServerName.make(server)
+          return attached.get(name)?.at(-1)?.client ?? entries.get(name)?.connection.client
+        },
+        fork,
+      })
       // Legacy era only: pending URL-mode elicitation forms, settled by notifications/elicitation/complete.
       const urlElicitations = new Map<string, Form.ID>()
 
@@ -949,6 +964,7 @@ export const layer = (options?: Options) =>
               })
               yield* save(entry)
               yield* Effect.logInfo("mcp connected", { server: name, tools: entry.connection.tools?.length })
+              fork(taskTracker.adopt(name))
               // Announce every list a consumer may read, since each reads them only on these events. A
               // connection another Location already holds has loaded its prompts, and no later change
               // would tell this one; prompts still loading read empty now and announce themselves later.
@@ -1002,6 +1018,9 @@ export const layer = (options?: Options) =>
               })
               yield* bus.publish(McpEvent.StatusChanged, { server: name })
             }),
+            alert: (alert) =>
+              bus.publish(McpTasks.Alerted, { server: name, method: alert.method, params: toJson(alert.params) }),
+            task: (task) => taskTracker.update(name, task),
             changed: (kind) =>
               Effect.gen(function* () {
                 if (kind === "skills" && entry.connection.skills && McpLifecycle.retained(entry.phase))
@@ -1436,6 +1455,15 @@ export const layer = (options?: Options) =>
           const server = ServerName.make(input.server)
           const call = (connection: McpClient.Connection) =>
             connection.callTool({ name: input.name, args: input.args, sessionID: input.sessionID })
+          // A call a server took as a background task reports as one, from now until it ends.
+          const tracked = <E>(effect: Effect.Effect<ToolResult, E>) =>
+            effect.pipe(
+              Effect.tap((result) =>
+                result.task
+                  ? taskTracker.track({ server, task: result.task, tool: input.name, sessionID: input.sessionID })
+                  : Effect.void,
+              ),
+            )
           // A lost reply is final: the call had been sent and may have run, so it is not sent again.
           const failed = (owner: string) =>
             Effect.mapError((error: Error) =>
@@ -1454,7 +1482,7 @@ export const layer = (options?: Options) =>
           // owns its name outright when no configured server has it.
           const client = attached.get(server)?.at(-1)
           if (client && (client.tools.some((tool) => tool.name === input.name) || !entries.has(server)))
-            return yield* call(client.client).pipe(failed("client"))
+            return yield* call(client.client).pipe(failed("client"), tracked)
           const target = yield* connected(server)
           if (!target.client)
             return yield* new ToolCallError({
@@ -1475,7 +1503,7 @@ export const layer = (options?: Options) =>
                   : error,
               ),
             )
-          return yield* target.entry.connection.recovering(target.client, once).pipe(failed("server"))
+          return yield* target.entry.connection.recovering(target.client, once).pipe(failed("server"), tracked)
         }),
         instructions: Effect.fn("MCP.instructions")(function* () {
           // An attached client's instructions speak for its name, as its tools do; the newest live one serves.
@@ -1576,6 +1604,7 @@ export const layer = (options?: Options) =>
               : Effect.fail(new Error(`MCP server "${name}" does not offer skills`)),
           )
         }),
+        tasks: () => taskTracker.list(),
         events: Effect.fn("MCP.events")(function* (server) {
           return (yield* connected(ServerName.make(server))).client?.events
         }),

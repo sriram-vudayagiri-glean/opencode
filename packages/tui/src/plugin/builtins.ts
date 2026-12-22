@@ -7,6 +7,7 @@ import SidebarLimit from "../feature-plugins/sidebar/limit"
 import SidebarMcp from "../feature-plugins/sidebar/mcp"
 import SidebarTodo from "../feature-plugins/sidebar/todo"
 import DiffViewer from "../feature-plugins/system/diff-viewer"
+import McpTasks from "../feature-plugins/system/mcp-tasks"
 import Notifications from "../feature-plugins/system/notifications"
 import Plugins from "../feature-plugins/system/plugins"
 import Storybook from "../feature-plugins/system/storybook"
@@ -24,6 +25,7 @@ export const builtins = [
   SidebarTodo,
   SidebarFooter,
   Notifications,
+  McpTasks,
   Plugins,
   Stats,
   Merman,

@@ -1,6 +1,7 @@
 export * as McpClient from "./client.js"
 
 import { pathToFileURL } from "node:url"
+import type { StandardSchemaV1 } from "@standard-schema/spec"
 import {
   type AuthProvider,
   Client,
@@ -207,6 +208,32 @@ export const decodeSkills = (entries: ReadonlyArray<unknown>): ReadonlyArray<Ski
     return parsed.success ? [parsed.data] : []
   })
 
+// MCP Tasks (SEP-1686, 2025-11-25): a task-augmented `tools/call` answers with a task handle instead of a result. The
+// SDK keeps the wire types but has no runtime, so these requests go out through `client.request` with our own schemas.
+const DEFAULT_TASK_TTL = 60 * 60 * 1_000
+const TaskFields = Schema.Struct({
+  taskId: Schema.String,
+  status: Schema.String,
+  statusMessage: Schema.optional(Schema.String),
+  createdAt: Schema.optional(Schema.String),
+  lastUpdatedAt: Schema.optional(Schema.String),
+  ttl: Schema.optional(Schema.NullOr(Schema.Number)),
+  pollInterval: Schema.optional(Schema.Number),
+})
+/** A task as a server reports it: `working` and `input_required` are live; `completed`, `failed` and `cancelled` are final. */
+export type Task = typeof TaskFields.Type
+const TaskResult = Schema.toStandardSchemaV1(TaskFields)
+const TaskList = Schema.toStandardSchemaV1(
+  Schema.Struct({ tasks: Schema.Array(TaskFields), nextCursor: Schema.optional(Schema.String) }),
+)
+const TASK_LIST_PAGES = 20
+
+/** A proactive event a server pushed outside any request, as `notifications/events/alert`. */
+export interface Alert {
+  readonly method: string
+  readonly params: Record<string, unknown>
+}
+
 /** A listed tool, keeping the server's fields except `icons`, each only when it has the right type. */
 export interface Tool {
   readonly name: string
@@ -235,6 +262,8 @@ export interface CallToolResult {
   /** The content blocks as the server sent them, for MCP App views; `content` is what the model gets. */
   readonly blocks: ReadonlyArray<Record<string, unknown>>
   readonly meta?: Record<string, unknown>
+  /** Set when the server accepted the call as a background task: `content` only says so, and the result comes later. */
+  readonly task?: Task
 }
 
 export type ElicitationFormParams = ElicitRequestFormParams
@@ -301,6 +330,10 @@ export interface Connection {
   readonly events: Events | undefined
   /** MCP Skills, when the server offers them with resources. Experimental; see `Skills`. */
   readonly skills: Skills | undefined
+  /** MCP Tasks, on a connection that negotiated 2025-11-25 or earlier with a server that declares them. */
+  readonly tasks: Tasks | undefined
+  readonly onAlert: (callback: (alert: Alert) => void) => void
+  readonly onTaskStatus: (callback: (task: Task) => void) => void
   readonly onClose: (callback: (reason: string) => void) => void
   readonly onSessionExpired: (callback: () => void) => void
   readonly onToolsChanged: (callback: () => void) => void
@@ -333,6 +366,16 @@ export interface Events {
     /** Replays nothing older than this, even from an older cursor. Defaults to an hour when resuming from a cursor. */
     readonly maxAgeMs?: number
   }) => Stream.Stream<EventMessage, Error>
+}
+
+/** MCP Tasks (SEP-1686). */
+export interface Tasks {
+  readonly get: (taskId: string) => Effect.Effect<Task, Error>
+  /** The result the task's own request would have returned; the server answers once the task is final. */
+  readonly result: (taskId: string) => Effect.Effect<CallToolResult, Error>
+  /** Every task the server lists, every page walked; none for a server that doesn't declare `tasks.list`. */
+  readonly list: () => Effect.Effect<ReadonlyArray<Task>, Error>
+  readonly cancel: (taskId: string) => Effect.Effect<Task, Error>
 }
 
 /** Experimental: MCP Skills is a beta extension; may change without compatibility guarantees. */
@@ -390,6 +433,7 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
     target.type === "attached" ? { execution: ATTACHED_EXECUTION_TIMEOUT } : target.config.timeout
   const protocol = target.type === "attached" ? (target.protocol ?? "legacy") : (target.config.protocol ?? "auto")
   const changed = { tools: () => {}, prompts: () => {}, resources: () => {} }
+  const pushed = { alert: (_alert: Alert) => {}, task: (_task: Task) => {} }
   const listChanged = (key: keyof typeof changed) => ({
     autoRefresh: false,
     debounceMs: 0,
@@ -513,6 +557,11 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
           Queue.failCauseUnsafe(open.queue, Cause.fail(new EventStreamTerminatedError({ server, ...params.error })))
       })
     }
+    // Servers push alerts and task changes on the standalone stream, so these are set on every connection.
+    client.setNotificationHandler("notifications/events/alert", { params: AnyValue }, (params) =>
+      pushed.alert({ method: "notifications/events/alert", params: isRecord(params) ? params : { value: params } }),
+    )
+    client.setNotificationHandler("notifications/tasks/status", { params: TaskResult }, (params) => pushed.task(params))
     if (elicitation) {
       // A 2026-07-28 server asks for input in the result of the request that needs it. Our SDK patch puts
       // that request's options on the context (`mcpReq.origin`, see patches/@modelcontextprotocol%2Fclient),
@@ -764,6 +813,77 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
     const skills =
       options.skills && advertised("resources") ? new SkillsClient(client, { skipInvalid: true }) : undefined
 
+    // MCP Tasks exist on the 2025-11-25 wire only; 2026-07-28 replaced them with an extension.
+    const serverTasks = client.getServerCapabilities() as { readonly tasks?: unknown } | undefined
+    const taskCapability = isRecord(serverTasks?.tasks) ? serverTasks.tasks : undefined
+    const callsAsTask =
+      isRecord(taskCapability?.requests) && isRecord(taskCapability.requests.tools)
+        ? taskCapability.requests.tools.call !== undefined
+        : false
+    const taskRequest = <A>(
+      what: string,
+      method: string,
+      params: Record<string, unknown>,
+      schema: StandardSchemaV1<unknown, A>,
+    ) => request(what, (signal) => client.request({ method, params }, schema, { ...catalog, signal }))
+    const sdkResult = (value: unknown) => {
+      const result = isRecord(value) ? value : {}
+      return { ...result, content: Array.isArray(result.content) ? result.content : [] } as SdkCallToolResult
+    }
+    // The server accepted a task-augmented call: the model is told the work is running in the background.
+    const taskOrResult = (value: unknown): SdkCallToolResult => {
+      const created = isRecord(value) ? decodeTask(value.task) : Option.none<Task>()
+      if (Option.isNone(created)) return sdkResult(value)
+      const task = created.value
+      return {
+        content: [
+          {
+            type: "text",
+            text: `MCP task ${task.taskId} is ${task.status} in the background on ${server}. OpenCode will report it in this session when it finishes; do not wait for it or poll it.`,
+          },
+        ],
+        task,
+      } as SdkCallToolResult
+    }
+    const tasks: Tasks | undefined =
+      client.getProtocolEra() === "modern" || (!taskCapability && !callsAsTask)
+        ? undefined
+        : {
+            get: (taskId) => taskRequest("get MCP task", "tasks/get", { taskId }, TaskResult),
+            result: (taskId) =>
+              Effect.tryPromise({
+                try: (signal) =>
+                  client.request({ method: "tasks/result", params: { taskId } }, AnyValue, {
+                    signal,
+                    timeout: execution,
+                  }),
+                catch: failure,
+              }).pipe(
+                Effect.tapError((error) =>
+                  Effect.logWarning("failed to get MCP task result", { server, error: error.message }),
+                ),
+                Effect.map((result) => toCallToolResult(sdkResult(result))),
+              ),
+            list: Effect.fnUntraced(function* () {
+              if (taskCapability?.list === undefined) return []
+              const all: Task[] = []
+              let cursor: string | undefined
+              for (let page = 0; page < TASK_LIST_PAGES; page++) {
+                const result = yield* taskRequest(
+                  "list MCP tasks",
+                  "tasks/list",
+                  cursor === undefined ? {} : { cursor },
+                  TaskList,
+                )
+                all.push(...result.tasks)
+                cursor = result.nextCursor
+                if (cursor === undefined) break
+              }
+              return all
+            }),
+            cancel: (taskId) => taskRequest("cancel MCP task", "tasks/cancel", { taskId }, TaskResult),
+          }
+
     // Annotated rather than `satisfies`: the inferred SDK types are cyclic, so declaration emit needs the named type.
     const connection: Connection = {
       modern: client.getProtocolEra() === "modern",
@@ -856,6 +976,7 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
                 ),
             }
           : undefined,
+      tasks,
       skills: skills?.supported
         ? {
             list: () =>
@@ -974,33 +1095,54 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
           ),
         ),
       callTool: (input) => {
-        const call = Effect.tryPromise({
-          try: (signal) =>
-            client.callTool(
-              {
-                name: input.name,
-                arguments: input.args ?? {},
-                ...(input.sessionID === undefined ? {} : { _meta: { "ai.opencode/sessionID": input.sessionID } }),
-              },
-              {
-                signal: claim(signal, input),
-                timeout: execution,
-                // Only asks for a progress token: progress on the response stream can keep proxies from closing it.
-                // The SDK timeout does not reset on progress; execution is the hard wall.
-                onprogress: () => {},
-                // Always passed, even for a tool we haven't listed, so the SDK never falls back to listing
-                // and caching the raw tools itself. Its types are narrower than what it reads (JSON values,
-                // a string `$schema`); ours keep the server's values. Leaving out `outputSchema` skips the
-                // SDK's output check: servers return results that miss or break their own schema (Zoom
-                // answers a 204 with nothing), and failing the call would report a completed action as failed.
-                toolDefinition: {
-                  ...(listed.get(input.name) ?? { name: input.name, inputSchema: { type: "object" } }),
-                  outputSchema: undefined,
-                } as CallToolRequestOptions["toolDefinition"],
-              },
-            ),
-          catch: (error) => error,
-        })
+        // A tool that runs as a task answers at once with a handle, so the caller isn't held for the whole run.
+        const support = listed.get(input.name)?.execution?.taskSupport
+        const asTask = tasks !== undefined && (support === "required" || (support === "optional" && callsAsTask))
+        const call = asTask
+          ? Effect.tryPromise({
+              try: (signal) =>
+                client.request(
+                  {
+                    method: "tools/call",
+                    params: {
+                      name: input.name,
+                      arguments: input.args ?? {},
+                      task: { ttl: DEFAULT_TASK_TTL },
+                      ...(input.sessionID === undefined ? {} : { _meta: { "ai.opencode/sessionID": input.sessionID } }),
+                    },
+                  },
+                  AnyValue,
+                  { signal: claim(signal, input), timeout: execution },
+                ),
+              catch: (error) => error,
+            }).pipe(Effect.map(taskOrResult))
+          : Effect.tryPromise({
+              try: (signal) =>
+                client.callTool(
+                  {
+                    name: input.name,
+                    arguments: input.args ?? {},
+                    ...(input.sessionID === undefined ? {} : { _meta: { "ai.opencode/sessionID": input.sessionID } }),
+                  },
+                  {
+                    signal: claim(signal, input),
+                    timeout: execution,
+                    // Only asks for a progress token: progress on the response stream can keep proxies from closing it.
+                    // The SDK timeout does not reset on progress; execution is the hard wall.
+                    onprogress: () => {},
+                    // Always passed, even for a tool we haven't listed, so the SDK never falls back to listing
+                    // and caching the raw tools itself. Its types are narrower than what it reads (JSON values,
+                    // a string `$schema`); ours keep the server's values. Leaving out `outputSchema` skips the
+                    // SDK's output check: servers return results that miss or break their own schema (Zoom
+                    // answers a 204 with nothing), and failing the call would report a completed action as failed.
+                    toolDefinition: {
+                      ...(listed.get(input.name) ?? { name: input.name, inputSchema: { type: "object" } }),
+                      outputSchema: undefined,
+                    } as CallToolRequestOptions["toolDefinition"],
+                  },
+                ),
+              catch: (error) => error,
+            })
         // A modern server rejects headers mirrored from a stale definition before running the tool,
         // so relist and retry once with the fresh definition.
         return call.pipe(
@@ -1018,6 +1160,12 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
       },
       onSessionExpired: (callback) => {
         session.expired = callback
+      },
+      onAlert: (callback) => {
+        pushed.alert = callback
+      },
+      onTaskStatus: (callback) => {
+        pushed.task = callback
       },
       onToolsChanged: (callback) => {
         changed.tools = callback
@@ -1136,6 +1284,7 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
   })
 })
 
+const decodeTask = Schema.decodeUnknownOption(TaskFields)
 const decodeMethodNotFound = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ error: Schema.Struct({ code: Schema.Literal(-32601) }) })),
 )
@@ -1182,6 +1331,7 @@ function toCallToolResult(result: SdkCallToolResult): CallToolResult {
     isError: result.isError === true,
     structured: result.structuredContent,
     ...(isRecord(result._meta) ? { meta: result._meta } : {}),
+    ...("task" in result && isRecord(result.task) ? { task: result.task as Task } : {}),
     blocks: result.content,
     content: result.content.flatMap((part): CallToolContent[] => {
       if (part.type === "text") return [{ type: "text", text: part.text }]

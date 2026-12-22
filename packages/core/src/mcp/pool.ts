@@ -151,6 +151,8 @@ interface Holder {
   readonly elicitation: McpClient.ElicitationHandler["create"]
   readonly closed: (failure: McpConnection.Failure, snapshot: McpConnection.Snapshot) => void
   readonly changed: (kind: McpConnection.Kind) => void
+  readonly alert: (alert: McpClient.Alert) => void
+  readonly task: (task: McpClient.Task) => void
 }
 
 type Outcome = "connected" | "private" | { readonly failure: McpConnection.Failure; readonly refusal?: "missing" }
@@ -274,6 +276,8 @@ export const layer = Layer.effect(
               Effect.sync(() => {
                 if (slot.connected) for (const holder of slot.holders) holder.changed(kind)
               }),
+            alert: (alert) => Effect.sync(() => slot.holders.forEach((holder) => holder.alert(alert))),
+            task: (task) => Effect.sync(() => slot.holders.forEach((holder) => holder.task(task))),
           },
         }),
       }
@@ -386,6 +390,8 @@ export const layer = Layer.effect(
             elicitation: elicit,
             closed: (failure, snapshot) => current(holder, () => input.events.closed(failure, snapshot)),
             changed: (kind) => current(holder, () => input.events.changed(kind)),
+            alert: (alert) => current(holder, () => input.events.alert?.(alert) ?? Effect.void),
+            task: (task) => current(holder, () => input.events.task?.(task) ?? Effect.void),
           }
           mode = { _tag: "Joining", claim, holder }
           const outcome = yield* acquire(selected.key, input.spec, holder).pipe(

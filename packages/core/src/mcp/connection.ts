@@ -40,6 +40,10 @@ export interface Events {
    * owner decides how to stop.
    */
   readonly closed: (failure: Failure, snapshot?: Snapshot) => Effect.Effect<void>
+  /** The server pushed a proactive event outside any request. */
+  readonly alert?: (alert: McpClient.Alert) => Effect.Effect<void>
+  /** The server reported a task's status. */
+  readonly task?: (task: McpClient.Task) => Effect.Effect<void>
   /** A request found the session expired, before the connection stops and reconnects. */
   readonly expired?: Effect.Effect<void>
   /** A catalog changed: the server said so, or the connection was torn down and every catalog emptied. */
@@ -259,6 +263,8 @@ export function make(input: Input): Connection {
     // Background refreshes (list-changed) can observe the expiry too; they do not retry, so
     // reconnect here for them. Foreground calls reconnect through `recovering`.
     client.onSessionExpired(() => input.fork(recover(client)))
+    client.onAlert((alert) => live(input.events.alert?.(alert) ?? Effect.void))
+    client.onTaskStatus((task) => live(input.events.task?.(task) ?? Effect.void))
     client.onToolsChanged(() => live(refreshTools(client).pipe(Effect.andThen(input.events.changed("tools")))))
     client.onPromptsChanged(() => live(refreshPrompts(client)))
     // MCP Skills announces a changed skill list as a resource list change.
